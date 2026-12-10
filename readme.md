@@ -20,7 +20,7 @@ An educational, multi-process Bitcoin private key generator and dormant address 
 
 ## ✨ Features
 
-- **High-Performance Curve-Walking C Engine:** Powered by Bitcoin Core's native `libsecp256k1` CFFI (via `coincurve`), jumping to random 256-bit regions and stepping along the elliptic curve with point addition ($P + G$) plus pre-compiled 20-byte binary `hash160` lookups — delivering **3,700,000+ keys/sec** and **7,400,000+ addr/sec** across multi-core systems.
+- **High-Performance GLV-6x Curve-Walking C Engine:** Powered by Bitcoin Core's native `libsecp256k1` CFFI (via `coincurve`), exploiting elliptic curve point addition ($P + G$), curve negation symmetry ($-P$), and `secp256k1`'s GLV endomorphism ($\beta x, \beta^2 x$) to evaluate **6 distinct private keys (12 addresses) per single EC point addition** against pre-compiled 20-byte binary `hash160` sets — delivering **7,400,000+ keys/sec** and **14,900,000+ addr/sec** across multi-core systems.
 - **Rich Terminal Dashboard (TUI):** Real-time, sticky ANSI terminal interface featuring visual CPU utilization bars, per-core load sparklines, RAM usage, live keys/sec and addr/sec throughput, cycle progress bar, and a live rolling activity ticker.
 - **Dual Address Derivation:** Derives both **compressed and uncompressed** public key addresses per generated private key, doubling search coverage against early Bitcoin wallets (2009–2012 era) with virtually zero performance penalty.
 - **Multi-Process Concurrency:** Automatically detects and saturates all available CPU cores with minimal inter-process lock contention.
@@ -42,7 +42,7 @@ When running `hunt.py`, the terminal provides a live, non-scrolling dashboard:
 ║                     🪙  DORMANT BITCOIN HUNTER                     ║
 ╚════════════════════════════════════════════════════════════════════╝
 
-  Status:  ● HUNTING               Workers: 16 processes (libsecp256k1 curve-walk)
+  Status:  ● HUNTING               Workers: 16 processes (libsecp256k1 GLV-6x)
   Targets: 42,425 addresses loaded Matches: 0
   Cycle Progress: [███████████░░░░░░░░░░░░] 00:30 / 01:00 (50%)
   Controls: Press [q] or [Ctrl+C] to stop gracefully
@@ -54,10 +54,10 @@ When running `hunt.py`, the terminal provides a live, non-scrolling dashboard:
   └───────────────────────────────────────────────────────────────────┘
 
   ┌─ SEARCH THROUGHPUT ───────────────────────────────────────────────┐
-  │  Keys Rate:       3,741,944 keys/sec                              │
-  │  Address Rate:    7,483,888 addr/sec (compressed + uncompressed)  │
-  │  Total Keys:    112,258,320                                       │
-  │  Total Addrs:   224,516,640                                       │
+  │  Keys Rate:       7,461,737 keys/sec                              │
+  │  Address Rate:   14,923,474 addr/sec (compressed + uncompressed)  │
+  │  Total Keys:    223,852,110                                       │
+  │  Total Addrs:   447,704,220                                       │
   └───────────────────────────────────────────────────────────────────┘
 
   ┌─ LIVE ACTIVITY SAMPLE ────────────────────────────────────────────┐

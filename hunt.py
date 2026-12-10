@@ -33,7 +33,13 @@ except ImportError:
     HAVE_COINCURVE = False
     HAVE_LIBSECP_CFFI = False
 
+SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+# secp256k1 GLV endomorphism cube roots of unity: beta^3 == 1 (mod p), lambda^3 == 1 (mod n)
+GLV_BETA = 0x7AE96A2B657C07106E64479EAC3434E99CF0497512F58995C1396C28719501EE
+GLV_BETA2 = (GLV_BETA * GLV_BETA) % SECP256K1_P
+GLV_LAMBDA = 0x5363AD4CC05C30E0A5261C028812645A122E22EA20816678DF02967C1B23BD72
+GLV_LAMBDA2 = (GLV_LAMBDA * GLV_LAMBDA) % SECP256K1_N
 
 try:
     import termios
@@ -217,9 +223,11 @@ def hunter(worker_idx, num_seconds, shared_counts, stop_event, sample_buf, match
         urandom = os.urandom
 
         if HAVE_LIBSECP_CFFI and target_hashes is not None:
-            # --- ULTRA-FAST CURVE-WALKING LIBSECP256K1 CFFI PATH ---
-            # Picks a random 256-bit private key k_base per stride and steps along the
-            # elliptic curve using cheap point addition (P + G) instead of full scalar mul.
+            # --- ULTRA-FAST CURVE-WALKING + 6-WAY GLV & NEGATION SYMMETRY ENGINE ---
+            # Each EC point addition P + G yields 6 distinct private keys (12 addresses):
+            #   (x, y) -> k,          (x, p-y) -> n - k
+            #   (beta*x, y) -> lam*k, (beta*x, p-y) -> n - lam*k
+            #   (beta^2*x, y) -> lam^2*k, (beta^2*x, p-y) -> n - lam^2*k
             ctx = coincurve.context.GLOBAL_CONTEXT.ctx
             p_a = _secp_ffi.new("secp256k1_pubkey *")
             p_b = _secp_ffi.new("secp256k1_pubkey *")
@@ -227,10 +235,14 @@ def hunter(worker_idx, num_seconds, shared_counts, stop_event, sample_buf, match
             _secp_lib.secp256k1_ec_pubkey_create(ctx, g_struct, (1).to_bytes(32, "big"))
             arr_a = _secp_ffi.new("const secp256k1_pubkey *[]", [p_a, g_struct])
             arr_b = _secp_ffi.new("const secp256k1_pubkey *[]", [p_b, g_struct])
+            step_pairs = ((p_b, arr_a), (p_a, arr_b))
 
             out_buf = _secp_ffi.new("unsigned char[65]")
             out_len = _secp_ffi.new("size_t *", 65)
             out_mv = memoryview(_secp_ffi.buffer(out_buf, 65))
+            u_buf = bytearray(65)
+            u_buf[0] = 4
+            u_mv = memoryview(u_buf)
             c_buf = bytearray(33)
             c_mv = memoryview(c_buf)
 
@@ -239,65 +251,133 @@ def hunter(worker_idx, num_seconds, shared_counts, stop_event, sample_buf, match
             combine_fn = _secp_lib.secp256k1_ec_pubkey_combine
             serialize_fn = _secp_lib.secp256k1_ec_pubkey_serialize
             ripemd_copy = hashlib.new("ripemd160").copy
+            int_from_bytes = int.from_bytes
+            P = SECP256K1_P
+            N = SECP256K1_N
+            BETA = GLV_BETA
+            BETA2 = GLV_BETA2
+            LAM = GLV_LAMBDA
+            LAM2 = GLV_LAMBDA2
 
-            STRIDE = 4096  # must be even; jumps to a fresh random 256-bit region every stride
-            max_base = SECP256K1_N - STRIDE - 2
+            STRIDE = 1024  # EC steps per stride (= 6,144 keys / 12,288 addresses)
+            HALF_STRIDE = STRIDE // 2
+            KEYS_PER_STRIDE = STRIDE * 6
+            max_base = N - STRIDE - 2
 
             while not stop_event.is_set():
-                k_base = (int.from_bytes(urandom(32), "big") % max_base) + 1
+                k_base = (int_from_bytes(urandom(32), "big") % max_base) + 1
                 if not create_fn(ctx, p_a, k_base.to_bytes(32, "big")):
                     continue
 
-                for offset in range(1, STRIDE + 1, 2):
-                    # Step 1: p_b = p_a + G  =>  private key = k_base + offset
-                    combine_fn(ctx, p_b, arr_a, 2)
-                    out_len[0] = 65
-                    serialize_fn(ctx, out_buf, out_len, p_b, UNCOMPRESSED)
-                    r_u = ripemd_copy()
-                    r_u.update(sha256(out_mv).digest())
-                    h_u = r_u.digest()
-                    if h_u in target_hashes:
-                        pk_hex = (k_base + offset).to_bytes(32, "big").hex()
-                        matched_addr = hash_to_address.get(h_u, pub_to_b58(bytes(out_mv)))
-                        record_match(pk_hex, matched_addr, "UNCOMPRESSED", match_count)
+                cur_step = 0
+                for _ in range(HALF_STRIDE):
+                    for dst, arr in step_pairs:
+                        cur_step += 1
+                        combine_fn(ctx, dst, arr, 2)
+                        out_len[0] = 65
+                        serialize_fn(ctx, out_buf, out_len, dst, UNCOMPRESSED)
 
-                    c_buf[0] = 3 if (out_mv[64] & 1) else 2
-                    c_buf[1:] = out_mv[1:33]
-                    r_c = ripemd_copy()
-                    r_c.update(sha256(c_mv).digest())
-                    h_c = r_c.digest()
-                    if h_c in target_hashes:
-                        pk_hex = (k_base + offset).to_bytes(32, "big").hex()
-                        matched_addr = hash_to_address.get(h_c, pub_to_b58(bytes(c_mv)))
-                        record_match(pk_hex, matched_addr, "COMPRESSED", match_count)
+                        c_pos_prefix = 3 if (out_mv[64] & 1) else 2
+                        c_neg_prefix = c_pos_prefix ^ 1
+                        x_pos_mv = out_mv[1:33]
+                        y_pos_mv = out_mv[33:65]
+                        x_int = int_from_bytes(x_pos_mv, "big")
+                        y_neg_bytes = (P - int_from_bytes(y_pos_mv, "big")).to_bytes(32, "big")
 
-                    # Step 2: p_a = p_b + G  =>  private key = k_base + offset + 1
-                    combine_fn(ctx, p_a, arr_b, 2)
-                    out_len[0] = 65
-                    serialize_fn(ctx, out_buf, out_len, p_a, UNCOMPRESSED)
-                    r_u = ripemd_copy()
-                    r_u.update(sha256(out_mv).digest())
-                    h_u = r_u.digest()
-                    if h_u in target_hashes:
-                        pk_hex = (k_base + offset + 1).to_bytes(32, "big").hex()
-                        matched_addr = hash_to_address.get(h_u, pub_to_b58(bytes(out_mv)))
-                        record_match(pk_hex, matched_addr, "UNCOMPRESSED", match_count)
+                        # --- Symmetry 1 & 2: P = (x, y) [k] and -P = (x, p-y) [n-k] ---
+                        r = ripemd_copy(); r.update(sha256(out_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            pk_hex = (k_base + cur_step).to_bytes(32, "big").hex()
+                            record_match(pk_hex, hash_to_address.get(h, pub_to_b58(bytes(out_mv))), "UNCOMPRESSED", match_count)
 
-                    c_buf[0] = 3 if (out_mv[64] & 1) else 2
-                    c_buf[1:] = out_mv[1:33]
-                    r_c = ripemd_copy()
-                    r_c.update(sha256(c_mv).digest())
-                    h_c = r_c.digest()
-                    if h_c in target_hashes:
-                        pk_hex = (k_base + offset + 1).to_bytes(32, "big").hex()
-                        matched_addr = hash_to_address.get(h_c, pub_to_b58(bytes(c_mv)))
-                        record_match(pk_hex, matched_addr, "COMPRESSED", match_count)
+                        c_buf[0] = c_pos_prefix; c_buf[1:] = x_pos_mv
+                        r = ripemd_copy(); r.update(sha256(c_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            pk_hex = (k_base + cur_step).to_bytes(32, "big").hex()
+                            record_match(pk_hex, hash_to_address.get(h, pub_to_b58(bytes(c_mv))), "COMPRESSED", match_count)
 
-                i += STRIDE
+                        c_buf[0] = c_neg_prefix
+                        r = ripemd_copy(); r.update(sha256(c_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            pk_hex = (N - (k_base + cur_step)).to_bytes(32, "big").hex()
+                            record_match(pk_hex, hash_to_address.get(h, pub_to_b58(bytes(c_mv))), "COMPRESSED", match_count)
+
+                        u_buf[1:33] = x_pos_mv; u_buf[33:65] = y_neg_bytes
+                        r = ripemd_copy(); r.update(sha256(u_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            pk_hex = (N - (k_base + cur_step)).to_bytes(32, "big").hex()
+                            record_match(pk_hex, hash_to_address.get(h, pub_to_b58(bytes(u_mv))), "UNCOMPRESSED", match_count)
+
+                        # --- Symmetry 3 & 4: (beta*x, y) [lam*k] and (beta*x, p-y) [n - lam*k] ---
+                        x1_bytes = ((x_int * BETA) % P).to_bytes(32, "big")
+                        c_buf[0] = c_pos_prefix; c_buf[1:] = x1_bytes
+                        r = ripemd_copy(); r.update(sha256(c_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = ((k_base + cur_step) * LAM) % N
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(c_mv))), "COMPRESSED", match_count)
+
+                        c_buf[0] = c_neg_prefix
+                        r = ripemd_copy(); r.update(sha256(c_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = N - (((k_base + cur_step) * LAM) % N)
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(c_mv))), "COMPRESSED", match_count)
+
+                        u_buf[1:33] = x1_bytes; u_buf[33:65] = y_pos_mv
+                        r = ripemd_copy(); r.update(sha256(u_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = ((k_base + cur_step) * LAM) % N
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(u_mv))), "UNCOMPRESSED", match_count)
+
+                        u_buf[33:65] = y_neg_bytes
+                        r = ripemd_copy(); r.update(sha256(u_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = N - (((k_base + cur_step) * LAM) % N)
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(u_mv))), "UNCOMPRESSED", match_count)
+
+                        # --- Symmetry 5 & 6: (beta^2*x, y) [lam^2*k] and (beta^2*x, p-y) [n - lam^2*k] ---
+                        x2_bytes = ((x_int * BETA2) % P).to_bytes(32, "big")
+                        c_buf[0] = c_pos_prefix; c_buf[1:] = x2_bytes
+                        r = ripemd_copy(); r.update(sha256(c_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = ((k_base + cur_step) * LAM2) % N
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(c_mv))), "COMPRESSED", match_count)
+
+                        c_buf[0] = c_neg_prefix
+                        r = ripemd_copy(); r.update(sha256(c_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = N - (((k_base + cur_step) * LAM2) % N)
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(c_mv))), "COMPRESSED", match_count)
+
+                        u_buf[1:33] = x2_bytes; u_buf[33:65] = y_pos_mv
+                        r = ripemd_copy(); r.update(sha256(u_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = ((k_base + cur_step) * LAM2) % N
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(u_mv))), "UNCOMPRESSED", match_count)
+
+                        u_buf[33:65] = y_neg_bytes
+                        r = ripemd_copy(); r.update(sha256(u_mv).digest())
+                        h = r.digest()
+                        if h in target_hashes:
+                            k_glv = N - (((k_base + cur_step) * LAM2) % N)
+                            record_match(k_glv.to_bytes(32, "big").hex(), hash_to_address.get(h, pub_to_b58(bytes(u_mv))), "UNCOMPRESSED", match_count)
+
+                i += KEYS_PER_STRIDE
                 shared_counts[worker_idx] = i
                 if worker_idx == 0:
                     last_pk_hex = (k_base + STRIDE).to_bytes(32, "big").hex()
-                    sample_data = f"{last_pk_hex}|{pub_to_b58(bytes(c_mv))}|{pub_to_b58(bytes(out_mv))}".encode("utf-8")[:255]
+                    last_c = (b"\x03" if (out_mv[64] & 1) else b"\x02") + bytes(out_mv[1:33])
+                    sample_data = f"{last_pk_hex}|{pub_to_b58(last_c)}|{pub_to_b58(bytes(out_mv))}".encode("utf-8")[:255]
                     sample_buf.value = sample_data
                 if num_seconds > 0 and (time.time() - start) >= num_seconds:
                     break
@@ -424,7 +504,7 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
     total_addrs = total_keys * 2
     num_targets = len(addresses.addresses)
     if HAVE_LIBSECP_CFFI:
-        engine_name = f"{CYAN}libsecp256k1 curve-walk{RESET}"
+        engine_name = f"{CYAN}libsecp256k1 GLV-6x{RESET}"
     elif HAVE_COINCURVE:
         engine_name = f"{CYAN}coincurve curve-walk{RESET}"
     else:

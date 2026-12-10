@@ -24,8 +24,16 @@ except ImportError:
 try:
     import coincurve
     HAVE_COINCURVE = True
+    try:
+        from coincurve._libsecp256k1 import ffi as _secp_ffi, lib as _secp_lib
+        HAVE_LIBSECP_CFFI = True
+    except ImportError:
+        HAVE_LIBSECP_CFFI = False
 except ImportError:
     HAVE_COINCURVE = False
+    HAVE_LIBSECP_CFFI = False
+
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
 try:
     import termios
@@ -208,45 +216,134 @@ def hunter(worker_idx, num_seconds, shared_counts, stop_event, sample_buf, match
         sha256 = hashlib.sha256
         urandom = os.urandom
 
-        if HAVE_COINCURVE and target_hashes is not None:
-            # --- ULTRA-FAST LIBSECP256K1 PATH WITH ENTROPY BATCHING ---
-            from_secret = coincurve.PublicKey.from_valid_secret
-            new_ripemd160 = lambda d: hashlib.new('ripemd160', d).digest()
-            BATCH_KEYS = 256
-            BATCH_BYTES = 32 * BATCH_KEYS
+        if HAVE_LIBSECP_CFFI and target_hashes is not None:
+            # --- ULTRA-FAST CURVE-WALKING LIBSECP256K1 CFFI PATH ---
+            # Picks a random 256-bit private key k_base per stride and steps along the
+            # elliptic curve using cheap point addition (P + G) instead of full scalar mul.
+            ctx = coincurve.context.GLOBAL_CONTEXT.ctx
+            p_a = _secp_ffi.new("secp256k1_pubkey *")
+            p_b = _secp_ffi.new("secp256k1_pubkey *")
+            g_struct = _secp_ffi.new("secp256k1_pubkey *")
+            _secp_lib.secp256k1_ec_pubkey_create(ctx, g_struct, (1).to_bytes(32, "big"))
+            arr_a = _secp_ffi.new("const secp256k1_pubkey *[]", [p_a, g_struct])
+            arr_b = _secp_ffi.new("const secp256k1_pubkey *[]", [p_b, g_struct])
+
+            out_buf = _secp_ffi.new("unsigned char[65]")
+            out_len = _secp_ffi.new("size_t *", 65)
+            out_mv = memoryview(_secp_ffi.buffer(out_buf, 65))
+            c_buf = bytearray(33)
+            c_mv = memoryview(c_buf)
+
+            UNCOMPRESSED = _secp_lib.SECP256K1_EC_UNCOMPRESSED
+            create_fn = _secp_lib.secp256k1_ec_pubkey_create
+            combine_fn = _secp_lib.secp256k1_ec_pubkey_combine
+            serialize_fn = _secp_lib.secp256k1_ec_pubkey_serialize
+            ripemd_copy = hashlib.new("ripemd160").copy
+
+            STRIDE = 4096  # must be even; jumps to a fresh random 256-bit region every stride
+            max_base = SECP256K1_N - STRIDE - 2
 
             while not stop_event.is_set():
-                # Batch entropy to eliminate kernel syscall context-switch overhead
-                rand_buf = urandom(BATCH_BYTES)
+                k_base = (int.from_bytes(urandom(32), "big") % max_base) + 1
+                if not create_fn(ctx, p_a, k_base.to_bytes(32, "big")):
+                    continue
 
-                for k in range(BATCH_KEYS):
-                    pk_bytes = rand_buf[k * 32:(k + 1) * 32]
-                    try:
-                        pub = from_secret(pk_bytes)
-                    except Exception:
-                        continue
+                for offset in range(1, STRIDE + 1, 2):
+                    # Step 1: p_b = p_a + G  =>  private key = k_base + offset
+                    combine_fn(ctx, p_b, arr_a, 2)
+                    out_len[0] = 65
+                    serialize_fn(ctx, out_buf, out_len, p_b, UNCOMPRESSED)
+                    r_u = ripemd_copy()
+                    r_u.update(sha256(out_mv).digest())
+                    h_u = r_u.digest()
+                    if h_u in target_hashes:
+                        pk_hex = (k_base + offset).to_bytes(32, "big").hex()
+                        matched_addr = hash_to_address.get(h_u, pub_to_b58(bytes(out_mv)))
+                        record_match(pk_hex, matched_addr, "UNCOMPRESSED", match_count)
 
-                    c_bytes = pub.format(compressed=True)
+                    c_buf[0] = 3 if (out_mv[64] & 1) else 2
+                    c_buf[1:] = out_mv[1:33]
+                    r_c = ripemd_copy()
+                    r_c.update(sha256(c_mv).digest())
+                    h_c = r_c.digest()
+                    if h_c in target_hashes:
+                        pk_hex = (k_base + offset).to_bytes(32, "big").hex()
+                        matched_addr = hash_to_address.get(h_c, pub_to_b58(bytes(c_mv)))
+                        record_match(pk_hex, matched_addr, "COMPRESSED", match_count)
+
+                    # Step 2: p_a = p_b + G  =>  private key = k_base + offset + 1
+                    combine_fn(ctx, p_a, arr_b, 2)
+                    out_len[0] = 65
+                    serialize_fn(ctx, out_buf, out_len, p_a, UNCOMPRESSED)
+                    r_u = ripemd_copy()
+                    r_u.update(sha256(out_mv).digest())
+                    h_u = r_u.digest()
+                    if h_u in target_hashes:
+                        pk_hex = (k_base + offset + 1).to_bytes(32, "big").hex()
+                        matched_addr = hash_to_address.get(h_u, pub_to_b58(bytes(out_mv)))
+                        record_match(pk_hex, matched_addr, "UNCOMPRESSED", match_count)
+
+                    c_buf[0] = 3 if (out_mv[64] & 1) else 2
+                    c_buf[1:] = out_mv[1:33]
+                    r_c = ripemd_copy()
+                    r_c.update(sha256(c_mv).digest())
+                    h_c = r_c.digest()
+                    if h_c in target_hashes:
+                        pk_hex = (k_base + offset + 1).to_bytes(32, "big").hex()
+                        matched_addr = hash_to_address.get(h_c, pub_to_b58(bytes(c_mv)))
+                        record_match(pk_hex, matched_addr, "COMPRESSED", match_count)
+
+                i += STRIDE
+                shared_counts[worker_idx] = i
+                if worker_idx == 0:
+                    last_pk_hex = (k_base + STRIDE).to_bytes(32, "big").hex()
+                    sample_data = f"{last_pk_hex}|{pub_to_b58(bytes(c_mv))}|{pub_to_b58(bytes(out_mv))}".encode("utf-8")[:255]
+                    sample_buf.value = sample_data
+                if num_seconds > 0 and (time.time() - start) >= num_seconds:
+                    break
+        elif HAVE_COINCURVE and target_hashes is not None:
+            # --- HIGH-LEVEL COINCURVE CURVE-WALKING FALLBACK ---
+            from_secret = coincurve.PublicKey.from_valid_secret
+            combine_keys = coincurve.PublicKey.combine_keys
+            g_pub = from_secret((1).to_bytes(32, "big"))
+            ripemd_copy = hashlib.new("ripemd160").copy
+            STRIDE = 2048
+            max_base = SECP256K1_N - STRIDE - 2
+
+            while not stop_event.is_set():
+                k_base = (int.from_bytes(urandom(32), "big") % max_base) + 1
+                try:
+                    pub = from_secret(k_base.to_bytes(32, "big"))
+                except Exception:
+                    continue
+
+                for offset in range(1, STRIDE + 1):
+                    pub = combine_keys([pub, g_pub])
                     u_bytes = pub.format(compressed=False)
+                    c_bytes = (b"\x03" if (u_bytes[64] & 1) else b"\x02") + u_bytes[1:33]
 
-                    h_c = new_ripemd160(sha256(c_bytes).digest())
-                    h_u = new_ripemd160(sha256(u_bytes).digest())
+                    r_u = ripemd_copy(); r_u.update(sha256(u_bytes).digest())
+                    h_u = r_u.digest()
+                    r_c = ripemd_copy(); r_c.update(sha256(c_bytes).digest())
+                    h_c = r_c.digest()
 
                     if h_c in target_hashes:
+                        pk_hex = (k_base + offset).to_bytes(32, "big").hex()
                         matched_addr = hash_to_address.get(h_c, pub_to_b58(c_bytes))
-                        record_match(pk_bytes.hex(), matched_addr, "COMPRESSED", match_count)
+                        record_match(pk_hex, matched_addr, "COMPRESSED", match_count)
                     elif h_u in target_hashes:
+                        pk_hex = (k_base + offset).to_bytes(32, "big").hex()
                         matched_addr = hash_to_address.get(h_u, pub_to_b58(u_bytes))
-                        record_match(pk_bytes.hex(), matched_addr, "UNCOMPRESSED", match_count)
+                        record_match(pk_hex, matched_addr, "UNCOMPRESSED", match_count)
 
-                i += BATCH_KEYS
-                if i % 4096 < BATCH_KEYS:
-                    shared_counts[worker_idx] = i
-                    if worker_idx == 0:
-                        sample_data = f"{pk_bytes.hex()}|{pub_to_b58(c_bytes)}|{pub_to_b58(u_bytes)}".encode('utf-8')[:255]
-                        sample_buf.value = sample_data
-                    if num_seconds > 0 and (time.time() - start) >= num_seconds:
-                        break
+                i += STRIDE
+                shared_counts[worker_idx] = i
+                if worker_idx == 0:
+                    last_pk_hex = (k_base + STRIDE).to_bytes(32, "big").hex()
+                    sample_data = f"{last_pk_hex}|{pub_to_b58(c_bytes)}|{pub_to_b58(u_bytes)}".encode("utf-8")[:255]
+                    sample_buf.value = sample_data
+                if num_seconds > 0 and (time.time() - start) >= num_seconds:
+                    break
         else:
             # --- COMPATIBILITY FALLBACK PATH (bitcoinlib HDKey) ---
             while not stop_event.is_set():
@@ -326,7 +423,12 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
 
     total_addrs = total_keys * 2
     num_targets = len(addresses.addresses)
-    engine_name = f"{CYAN}libsecp256k1 (fast){RESET}" if HAVE_COINCURVE else f"{YELLOW}bitcoinlib (fallback){RESET}"
+    if HAVE_LIBSECP_CFFI:
+        engine_name = f"{CYAN}libsecp256k1 curve-walk{RESET}"
+    elif HAVE_COINCURVE:
+        engine_name = f"{CYAN}coincurve curve-walk{RESET}"
+    else:
+        engine_name = f"{YELLOW}bitcoinlib (fallback){RESET}"
 
     output = []
     output.append(f"{BOLD}{CYAN}╔════════════════════════════════════════════════════════════════════╗{RESET}")
@@ -350,10 +452,10 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
     output.append(f"  {DIM}└───────────────────────────────────────────────────────────────────┘{RESET}")
     output.append("")
     output.append(f"  {DIM}┌─ SEARCH THROUGHPUT ───────────────────────────────────────────────┐{RESET}")
-    output.append(pad_box_line(f"{BOLD}Keys Rate:{RESET}      {CYAN}{math.floor(key_rate):>9,}{RESET} keys/sec"))
-    output.append(pad_box_line(f"{BOLD}Address Rate:{RESET}   {GREEN}{math.floor(addr_rate):>9,}{RESET} addr/sec (compressed + uncompressed)"))
-    output.append(pad_box_line(f"{BOLD}Total Keys:{RESET}     {total_keys:>9,}"))
-    output.append(pad_box_line(f"{BOLD}Total Addrs:{RESET}    {total_addrs:>9,}"))
+    output.append(pad_box_line(f"{BOLD}Keys Rate:{RESET}      {CYAN}{math.floor(key_rate):>10,}{RESET} keys/sec"))
+    output.append(pad_box_line(f"{BOLD}Address Rate:{RESET}   {GREEN}{math.floor(addr_rate):>10,}{RESET} addr/sec (compressed + uncompressed)"))
+    output.append(pad_box_line(f"{BOLD}Total Keys:{RESET}     {total_keys:>10,}"))
+    output.append(pad_box_line(f"{BOLD}Total Addrs:{RESET}    {total_addrs:>10,}"))
     output.append(f"  {DIM}└───────────────────────────────────────────────────────────────────┘{RESET}")
     output.append("")
     output.append(f"  {DIM}┌─ LIVE ACTIVITY SAMPLE ────────────────────────────────────────────┐{RESET}")

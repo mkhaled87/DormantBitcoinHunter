@@ -22,7 +22,7 @@ echo "Press [q] or [Ctrl+C] to stop."
 echo ""
 
 while true; do
-    "$PYTHON_EXEC" hunt.py
+    "$PYTHON_EXEC" hunt.py "$@"
     exit_code=$?
 
     # If hunt.py exited with a non-zero code (user pressed 'q' or Ctrl+C), stop looping

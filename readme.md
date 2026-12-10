@@ -20,16 +20,15 @@ An educational, multi-process Bitcoin private key generator and dormant address 
 
 ## ✨ Features
 
-- **High-Performance GLV-6x Curve-Walking C Engine:** Powered by Bitcoin Core's native `libsecp256k1` CFFI (via `coincurve`), exploiting elliptic curve point addition ($P + G$), curve negation symmetry ($-P$), and `secp256k1`'s GLV endomorphism ($\beta x, \beta^2 x$) to evaluate **6 distinct private keys (12 addresses) per single EC point addition** against pre-compiled 20-byte binary `hash160` sets — delivering **7,400,000+ keys/sec** and **14,900,000+ addr/sec** across multi-core systems.
-- **Rich Terminal Dashboard (TUI):** Real-time, sticky ANSI terminal interface featuring visual CPU utilization bars, per-core load sparklines, RAM usage, live keys/sec and addr/sec throughput, cycle progress bar, and a live rolling activity ticker.
-- **Dual Address Derivation:** Derives both **compressed and uncompressed** public key addresses per generated private key, doubling search coverage against early Bitcoin wallets (2009–2012 era) with virtually zero performance penalty.
-- **Multi-Process Concurrency:** Automatically detects and saturates all available CPU cores with minimal inter-process lock contention.
-- **Graceful Shutdown & Controls:** Press **`q`** or **`Ctrl+C`** at any point to stop all parallel workers cleanly without tracebacks, restoring terminal state and displaying final metrics.
-- **Fast Lookups:** Utilizes $O(1)$ set lookups against 42,000+ dormant addresses.
-- **Cryptographically Secure RNG:** Uses Python's `os.urandom(32)` to generate unbiased 256-bit entropy.
-- **Balance Verification:** Live balance queries on hits via `bitcoinlib`.
-- **Instant Alerts:** Configurable SMTP email notifications with TLS.
-- **Continuous Execution:** Included shell and batch scripts for 24/7 background operation.
+- **Portable OpenCL GPU Engine (Zero Extra Dependencies):** Runs 100% of the hot loop data-parallel on any OpenCL 1.2 GPU (**Apple Silicon, NVIDIA, AMD, Intel**) via Python's built-in `ctypes` loader (no `pyopencl` build headaches!). Combines **4×64-bit `secp256k1` field math**, **Montgomery's batch modular inversion**, **6-way GLV endomorphism + curve negation symmetry**, **register-only `SHA-256`/`RIPEMD-160`**, and a **two-stage GPU Bloom filter + 64-bit hash table** — delivering **190M+ keys/sec** and **380M+ addr/sec** on an Apple M4 Max GPU.
+- **High-Performance CPU Fallback & Hybrid Mode:** Runs in **Hybrid mode (GPU + all CPU cores)** by default for maximum combined throughput (**387M+ addr/s** on M4 Max), or falls back seamlessly to Bitcoin Core's native `libsecp256k1` CFFI with curve-walking ($P + G$) and GLV-6x symmetry (**14M+ addr/sec** on 16 cores) on CPU-only machines. Use `--gpu` for quiet GPU-only mode or `--cpu` for CPU-only mode.
+- **Rich Terminal Dashboard (TUI):** Real-time, sticky ANSI terminal interface featuring GPU device status & batch latency, visual CPU utilization bars, per-core load sparklines, RAM usage, live keys/sec and addr/sec throughput, cycle progress bar, and a live rolling activity ticker.
+- **Dual Address Derivation:** Derives both **compressed and uncompressed** public key addresses per generated private key, doubling search coverage against early Bitcoin wallets (2009–2012 era).
+- **Graceful Shutdown & Controls:** Press **`q`** or **`Ctrl+C`** at any point to stop GPU/CPU workers cleanly without tracebacks, restoring terminal state and displaying final metrics.
+- **Fast Lookups:** Pre-compiled 20-byte `hash160` sets (CPU) and L1/L2-cache Bloom filter + 64-bit table (GPU) against 42,000+ dormant addresses.
+- **Cryptographically Secure RNG:** Uses Python's `os.urandom(32)` to seed independent non-overlapping 256-bit regions.
+- **Balance Verification & Instant Alerts:** Live balance queries on hits via `bitcoinlib`, local logging to `keys-found.txt`, and configurable SMTP TLS email alerts.
+- **Continuous Execution:** Included shell and batch scripts (`run_forever.sh` / `run_forever.bat`) for 24/7 operation.
 
 ---
 
@@ -42,22 +41,23 @@ When running `hunt.py`, the terminal provides a live, non-scrolling dashboard:
 ║                     🪙  DORMANT BITCOIN HUNTER                     ║
 ╚════════════════════════════════════════════════════════════════════╝
 
-  Status:  ● HUNTING               Workers: 16 processes (libsecp256k1 GLV-6x)
-  Targets: 42,425 addresses loaded Matches: 0
-  Cycle Progress: [███████████░░░░░░░░░░░░] 00:30 / 01:00 (50%)
+  Status:  ● HUNTING     Engine: GPU + 16 CPU (OpenCL Hybrid GLV-6x)
+  Targets: 42,425 addresses loaded      Matches: 0
+  Cycle Progress: [████████████░░░░░░░░░░░░] 05:00 / 10:00 (50%)
   Controls: Press [q] or [Ctrl+C] to stop gracefully
 
   ┌─ SYSTEM UTILIZATION ──────────────────────────────────────────────┐
-  │  CPU Usage:  [████████████████████████]  99.8%                    │
+  │  GPU Device: Apple M4 Max (40 CUs, 260ms/batch) ● ACTIVE          │
+  │  CPU Usage:  [████████████████████████]  99.2%                    │
   │  Per-Core:   [████████████████] (16 Cores)                        │
   │  RAM Usage:  [███████████░░░░░░░░░░░░░]  44.8% (56.4G / 128.0G)   │
   └───────────────────────────────────────────────────────────────────┘
 
   ┌─ SEARCH THROUGHPUT ───────────────────────────────────────────────┐
-  │  Keys Rate:       7,461,737 keys/sec                              │
-  │  Address Rate:   14,923,474 addr/sec (compressed + uncompressed)  │
-  │  Total Keys:    223,852,110                                       │
-  │  Total Addrs:   447,704,220                                       │
+  │  Keys Rate:       193,634,902 keys/sec                            │
+  │  Address Rate:    387,269,804 addr/sec (comp + uncomp)            │
+  │  Total Keys:    58,090,470,600                                    │
+  │  Total Addrs:  116,180,941,200                                    │
   └───────────────────────────────────────────────────────────────────┘
 
   ┌─ LIVE ACTIVITY SAMPLE ────────────────────────────────────────────┐
@@ -106,9 +106,19 @@ Edit `env.py` to match your preferences:
 
 ### 4. Running the Hunter
 
-**Single Timed Run:**
+**Default Mode (Hybrid OpenCL GPU + all CPU cores; auto-falls back to CPU if no GPU is found):**
 ```bash
 python3 hunt.py
+```
+
+**CLI Mode Overrides (also forwarded by `./run_forever.sh` and `run_forever.bat`):**
+```bash
+python3 hunt.py --hybrid           # Run OpenCL GPU + all CPU cores together (default)
+python3 hunt.py --gpu              # Force GPU-only mode (keeps CPU cool & idle)
+python3 hunt.py --cpu              # Force multi-core CPU-only mode
+python3 hunt.py --time 120         # Run a 120-second cycle (0 = continuous)
+python3 hunt.py --cpu --workers 8  # Limit CPU mode to 8 worker processes
+./run_forever.sh --gpu             # Continuous loop forwarding CLI flags
 ```
 
 **Continuous Mode:**
@@ -130,8 +140,13 @@ All settings are configured inside `env.py`:
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `NUM_INSTANCES` | integer | `0` | Number of parallel worker processes (`0` uses all detected CPU cores). |
-| `MAX_SECONDS` | integer | `60` | Duration (in seconds) of each execution cycle before printing statistics. |
+| `NUM_INSTANCES` | integer | `0` | Number of parallel CPU worker processes (`0` uses all detected CPU cores). |
+| `MAX_SECONDS` | integer | `600` | Duration (in seconds) of each execution cycle (default: 10 min; `0` = continuous mode). |
+| `USE_GPU` | boolean | `True` | Automatically accelerate hunting on any available OpenCL 1.2 GPU. |
+| `USE_CPU_WITH_GPU` | boolean | `True` | Run multi-core CPU workers alongside the GPU in hybrid mode by default. |
+| `GPU_DEVICE_INDEX` | integer | `0` | Index of the OpenCL GPU to use on multi-GPU systems. |
+| `GPU_BATCH_STEPS` | integer | `64` | Curve-walk EC steps per GPU thread per batch (each step checks 12 addresses). |
+| `GPU_THREADS` | integer | `0` | Parallel GPU work-items (`0` = auto-scaled to your GPU's compute units). |
 | `OUT_FILE` | string | `"./keys-found.txt"` | File destination where matched private keys and balances are saved. |
 | `SEND_EMAILS` | boolean | `True` | Whether to send an email alert when a match is found. |
 | `SEND_TO` | list | `["email@email.com"]` | Recipient email address(es). |

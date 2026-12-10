@@ -5,7 +5,7 @@ echo Press [q] or [Ctrl+C] to stop.
 echo.
 
 :loop
-python hunt.py
+python hunt.py %*
 if errorlevel 1 (
     echo.
     echo Hunter stopped by user.

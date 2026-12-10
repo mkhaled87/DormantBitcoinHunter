@@ -24,4 +24,4 @@ Homepage = "https://github.com/mkhaled87/DormantBitcoinHunter"
 Repository = "https://github.com/mkhaled87/DormantBitcoinHunter"
 
 [tool.setuptools]
-py-modules = ["hunt", "addresses"]
+py-modules = ["hunt", "addresses", "gpu_opencl"]

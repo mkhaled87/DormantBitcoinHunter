@@ -12,9 +12,18 @@ import ssl
 import re
 import signal
 import hashlib
+import threading
+import argparse
 from email.message import EmailMessage
 from bitcoinlib.keys import HDKey
 from bitcoinlib.services.services import Service
+
+try:
+    import gpu_opencl
+    HAVE_GPU_MODULE = True
+except ImportError:
+    gpu_opencl = None
+    HAVE_GPU_MODULE = False
 
 try:
     import psutil
@@ -451,7 +460,43 @@ def hunter(worker_idx, num_seconds, shared_counts, stop_event, sample_buf, match
         pass
 
 
-def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matches, sample_str, inst_count, is_final=False, stop_status=None):
+def gpu_worker_loop(gpu_hunter, gpu_state, stop_event, sample_buf, match_count):
+    """Runs persistent-state OpenCL GPU batches in a dedicated background thread."""
+    hash_to_address = getattr(addresses, "HASH160_TO_ADDRESS", {})
+    try:
+        while not stop_event.is_set():
+            t0 = time.perf_counter()
+            hits = gpu_hunter.run_batch()
+            batch_ms = (time.perf_counter() - t0) * 1000.0
+
+            gpu_state["keys"] += gpu_hunter.keys_per_batch
+            gpu_state["batch_ms"] = batch_ms
+            gpu_state["batches"] += 1
+
+            # Verify any GPU candidate hits (full 20-byte HASH160 check on CPU)
+            for pk_hex, hash160_bytes, is_comp in hits:
+                matched_addr = hash_to_address.get(hash160_bytes)
+                if matched_addr is not None:
+                    key_type = "COMPRESSED" if is_comp else "UNCOMPRESSED"
+                    record_match(pk_hex, matched_addr, key_type, match_count)
+
+            # Update live sample ticker once per batch (negligible cost on CPU)
+            if HAVE_COINCURVE:
+                try:
+                    pk_hex = gpu_hunter.get_sample_key_hex()
+                    pub = coincurve.PublicKey.from_valid_secret(bytes.fromhex(pk_hex))
+                    c_addr = pub_to_b58(pub.format(compressed=True))
+                    u_addr = pub_to_b58(pub.format(compressed=False))
+                    sample_buf.value = f"{pk_hex}|{c_addr}|{u_addr}".encode("utf-8")[:255]
+                except Exception:
+                    pass
+    except Exception as e:
+        gpu_state["error"] = str(e)
+    finally:
+        gpu_state["active"] = False
+
+
+def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matches, sample_str, inst_count, is_final=False, stop_status=None, gpu_info=None):
     if psutil:
         cpu_pct = psutil.cpu_percent(interval=None)
         per_cpu = psutil.cpu_percent(interval=None, percpu=True)
@@ -503,19 +548,26 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
 
     total_addrs = total_keys * 2
     num_targets = len(addresses.addresses)
-    if HAVE_LIBSECP_CFFI:
-        engine_name = f"{CYAN}libsecp256k1 GLV-6x{RESET}"
-    elif HAVE_COINCURVE:
-        engine_name = f"{CYAN}coincurve curve-walk{RESET}"
+
+    if gpu_info and inst_count > 0:
+        workers_disp = f"GPU + {inst_count} CPU ({MAGENTA}OpenCL Hybrid GLV-6x{RESET})"
+    elif gpu_info:
+        workers_disp = f"{gpu_info['num_threads']:,} GPU threads ({MAGENTA}OpenCL GLV-6x{RESET})"
     else:
-        engine_name = f"{YELLOW}bitcoinlib (fallback){RESET}"
+        if HAVE_LIBSECP_CFFI:
+            engine_name = f"{CYAN}libsecp256k1 GLV-6x{RESET}"
+        elif HAVE_COINCURVE:
+            engine_name = f"{CYAN}coincurve curve-walk{RESET}"
+        else:
+            engine_name = f"{YELLOW}bitcoinlib (fallback){RESET}"
+        workers_disp = f"{inst_count} processes ({engine_name})"
 
     output = []
     output.append(f"{BOLD}{CYAN}╔════════════════════════════════════════════════════════════════════╗{RESET}")
     output.append(f"{BOLD}{CYAN}║                     🪙  DORMANT BITCOIN HUNTER                     ║{RESET}")
     output.append(f"{BOLD}{CYAN}╚════════════════════════════════════════════════════════════════════╝{RESET}")
     output.append("")
-    output.append(f"  {BOLD}Status:{RESET}  {status_str:<26} {BOLD}Workers:{RESET} {inst_count} processes ({engine_name})")
+    output.append(f"  {BOLD}Status:{RESET}  {status_str:<26} {BOLD}Engine:{RESET} {workers_disp}")
     output.append(f"  {BOLD}Targets:{RESET} {num_targets:,} addresses loaded      {BOLD}Matches:{RESET} {BOLD}{GREEN if matches == 0 else RED}{matches}{RESET}")
     output.append(f"  {BOLD}Cycle Progress:{RESET} {time_disp}")
     if not is_final:
@@ -524,6 +576,12 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
         output.append("")
     output.append("")
     output.append(f"  {DIM}┌─ SYSTEM UTILIZATION ──────────────────────────────────────────────┐{RESET}")
+    if gpu_info:
+        gpu_badge = f"{GREEN}● ACTIVE{RESET}" if not is_final else f"{CYAN}✔ IDLE{RESET}"
+        batch_ms = gpu_info.get("batch_ms", 0.0)
+        batch_str = f"{batch_ms:.0f}ms/batch" if batch_ms > 0 else "warming up"
+        gpu_name_short = gpu_info["name"][:22]
+        output.append(pad_box_line(f"{BOLD}GPU Device:{RESET} {MAGENTA}{gpu_name_short}{RESET} ({gpu_info['compute_units']} CUs, {batch_str}) {gpu_badge}"))
     output.append(pad_box_line(f"{BOLD}CPU Usage:{RESET}  [{cpu_bar}] {BOLD}{cpu_pct:5.1f}%{RESET}"))
     if spark:
         core_count = len(per_cpu)
@@ -532,10 +590,10 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
     output.append(f"  {DIM}└───────────────────────────────────────────────────────────────────┘{RESET}")
     output.append("")
     output.append(f"  {DIM}┌─ SEARCH THROUGHPUT ───────────────────────────────────────────────┐{RESET}")
-    output.append(pad_box_line(f"{BOLD}Keys Rate:{RESET}      {CYAN}{math.floor(key_rate):>10,}{RESET} keys/sec"))
-    output.append(pad_box_line(f"{BOLD}Address Rate:{RESET}   {GREEN}{math.floor(addr_rate):>10,}{RESET} addr/sec (compressed + uncompressed)"))
-    output.append(pad_box_line(f"{BOLD}Total Keys:{RESET}     {total_keys:>10,}"))
-    output.append(pad_box_line(f"{BOLD}Total Addrs:{RESET}    {total_addrs:>10,}"))
+    output.append(pad_box_line(f"{BOLD}Keys Rate:{RESET}     {CYAN}{math.floor(key_rate):>13,}{RESET} keys/sec"))
+    output.append(pad_box_line(f"{BOLD}Address Rate:{RESET}  {GREEN}{math.floor(addr_rate):>13,}{RESET} addr/sec (comp + uncomp)"))
+    output.append(pad_box_line(f"{BOLD}Total Keys:{RESET}    {total_keys:>13,}"))
+    output.append(pad_box_line(f"{BOLD}Total Addrs:{RESET}   {total_addrs:>13,}"))
     output.append(f"  {DIM}└───────────────────────────────────────────────────────────────────┘{RESET}")
     output.append("")
     output.append(f"  {DIM}┌─ LIVE ACTIVITY SAMPLE ────────────────────────────────────────────┐{RESET}")
@@ -548,24 +606,89 @@ def render_dashboard(elapsed, max_seconds, total_keys, key_rate, addr_rate, matc
 
 
 if __name__ == '__main__':
-    if env.NUM_INSTANCES == 0:
-        inst_count = multiprocessing.cpu_count()
-    else:
-        inst_count = env.NUM_INSTANCES
+    parser = argparse.ArgumentParser(description="Dormant Bitcoin Hunter (OpenCL GPU + Multi-Core CPU)")
+    parser.add_argument("--cpu", action="store_true", help="Force CPU-only mode (disable OpenCL GPU)")
+    parser.add_argument("--gpu", action="store_true", help="Force GPU-only mode (disable CPU workers)")
+    parser.add_argument("--hybrid", action="store_true", help="Run OpenCL GPU and all CPU cores simultaneously (default)")
+    parser.add_argument("--time", type=int, default=None, help="Override MAX_SECONDS from env.py (0 = continuous)")
+    parser.add_argument("--workers", type=int, default=None, help="Override NUM_INSTANCES CPU workers from env.py")
+    args = parser.parse_args()
 
-    shared_counts = multiprocessing.RawArray(ctypes.c_uint64, inst_count)
+    max_seconds = getattr(env, "MAX_SECONDS", 600) if args.time is None else args.time
+    use_gpu = getattr(env, "USE_GPU", True)
+    use_cpu_with_gpu = getattr(env, "USE_CPU_WITH_GPU", True)
+
+    if args.cpu:
+        use_gpu = False
+    elif args.hybrid:
+        use_gpu = True
+        use_cpu_with_gpu = True
+    elif args.gpu:
+        use_gpu = True
+        use_cpu_with_gpu = False
+
+    # Attempt OpenCL GPU initialization if requested
+    gpu_hunter = None
+    gpu_info = None
+    gpu_state = {"keys": 0, "batch_ms": 0.0, "batches": 0, "active": False, "error": None}
+    gpu_thread = None
+
+    if use_gpu and HAVE_GPU_MODULE and HAVE_COINCURVE and getattr(addresses, "TARGET_HASHES", None):
+        try:
+            gpu_devices = gpu_opencl.detect_gpu_devices()
+            if gpu_devices:
+                gpu_dev_idx = getattr(env, "GPU_DEVICE_INDEX", 0)
+                gpu_batch_steps = getattr(env, "GPU_BATCH_STEPS", 64)
+                gpu_threads = getattr(env, "GPU_THREADS", 0)
+                gpu_hunter = gpu_opencl.OpenCLHunter(
+                    addresses.TARGET_HASHES,
+                    device_index=gpu_dev_idx,
+                    num_threads=gpu_threads if gpu_threads > 0 else None,
+                    batch_steps=gpu_batch_steps,
+                )
+                gpu_info = {
+                    "name": gpu_hunter.device_name,
+                    "compute_units": gpu_hunter.compute_units,
+                    "num_threads": gpu_hunter.num_threads,
+                    "batch_ms": 0.0,
+                }
+        except Exception as e:
+            if args.gpu:
+                print(f"Warning: OpenCL GPU initialization failed ({e}); falling back to CPU.")
+            gpu_hunter = None
+            gpu_info = None
+
+    # Determine CPU worker count
+    if gpu_hunter is not None and not use_cpu_with_gpu:
+        inst_count = 0
+    else:
+        cfg_workers = env.NUM_INSTANCES if args.workers is None else args.workers
+        inst_count = multiprocessing.cpu_count() if cfg_workers == 0 else cfg_workers
+
+    shared_counts = multiprocessing.RawArray(ctypes.c_uint64, max(1, inst_count))
     sample_buf = multiprocessing.Array(ctypes.c_char, 256)
     match_count = multiprocessing.Value('i', 0)
     stop_event = multiprocessing.Event()
 
+    # Start CPU workers (if CPU or Hybrid mode)
     processes = []
     for i in range(inst_count):
         p = multiprocessing.Process(
             target=hunter,
-            args=(i, env.MAX_SECONDS, shared_counts, stop_event, sample_buf, match_count)
+            args=(i, max_seconds, shared_counts, stop_event, sample_buf, match_count)
         )
         processes.append(p)
         p.start()
+
+    # Start OpenCL GPU worker thread (if GPU or Hybrid mode)
+    if gpu_hunter is not None:
+        gpu_state["active"] = True
+        gpu_thread = threading.Thread(
+            target=gpu_worker_loop,
+            args=(gpu_hunter, gpu_state, stop_event, sample_buf, match_count),
+            daemon=True,
+        )
+        gpu_thread.start()
 
     is_tty = sys.stdout.isatty()
     old_term_settings = None
@@ -589,12 +712,16 @@ if __name__ == '__main__':
 
     try:
         while True:
-            time.sleep(0.15)
+            time.sleep(0.12)
             elapsed = time.time() - start_time
-            total_keys = sum(shared_counts)
+            cpu_keys = sum(shared_counts) if inst_count > 0 else 0
+            total_keys = cpu_keys + gpu_state["keys"]
             key_rate = total_keys / elapsed if elapsed > 0 else 0
             addr_rate = (total_keys * 2) / elapsed if elapsed > 0 else 0
             matches = match_count.value
+
+            if gpu_info is not None:
+                gpu_info["batch_ms"] = gpu_state["batch_ms"]
 
             # Check for keyboard shortcut to stop
             key = get_keypress()
@@ -609,8 +736,8 @@ if __name__ == '__main__':
 
             if is_tty:
                 dashboard = render_dashboard(
-                    elapsed, env.MAX_SECONDS, total_keys, key_rate, addr_rate,
-                    matches, sample_str, inst_count, is_final=False
+                    elapsed, max_seconds, total_keys, key_rate, addr_rate,
+                    matches, sample_str, inst_count, is_final=False, gpu_info=gpu_info
                 )
                 sys.stdout.write("\033[H" + dashboard + "\n")
                 sys.stdout.flush()
@@ -621,11 +748,13 @@ if __name__ == '__main__':
                     print(f"[{format_seconds(elapsed)}] {total_keys:,} keys ({total_keys*2:,} addr) | {math.floor(key_rate):,} keys/s | {cpu_str}")
 
             # Check if cycle time is reached
-            if env.MAX_SECONDS > 0 and elapsed >= env.MAX_SECONDS:
+            if max_seconds > 0 and elapsed >= max_seconds:
                 break
 
-            # If all processes terminated early
-            if not any(p.is_alive() for p in processes):
+            # If all workers terminated early
+            cpu_alive = any(p.is_alive() for p in processes)
+            gpu_alive = gpu_thread is not None and gpu_thread.is_alive()
+            if not cpu_alive and not gpu_alive:
                 break
 
     except KeyboardInterrupt:
@@ -641,17 +770,28 @@ if __name__ == '__main__':
             except Exception:
                 pass
 
-        # Join worker processes cleanly
+        # Join GPU thread cleanly
+        if gpu_thread is not None:
+            gpu_thread.join(timeout=2.0)
+
+        # Join CPU worker processes cleanly
         for p in processes:
             p.join(timeout=0.5)
             if p.is_alive():
                 p.terminate()
 
+        if gpu_hunter is not None:
+            gpu_hunter.close()
+
         elapsed = time.time() - start_time
-        total_keys = sum(shared_counts)
+        cpu_keys = sum(shared_counts) if inst_count > 0 else 0
+        total_keys = cpu_keys + gpu_state["keys"]
         key_rate = total_keys / elapsed if elapsed > 0 else 0
         addr_rate = (total_keys * 2) / elapsed if elapsed > 0 else 0
         matches = match_count.value
+
+        if gpu_info is not None:
+            gpu_info["batch_ms"] = gpu_state["batch_ms"]
 
         try:
             sample_str = sample_buf.value.decode('utf-8')
@@ -662,14 +802,14 @@ if __name__ == '__main__':
             sys.stdout.write("\033[?25h")  # restore cursor
             final_status = "STOPPED" if interrupted_by_user else "COMPLETED"
             dashboard = render_dashboard(
-                elapsed, env.MAX_SECONDS, total_keys, key_rate, addr_rate,
-                matches, sample_str, inst_count, is_final=True, stop_status=final_status
+                elapsed, max_seconds, total_keys, key_rate, addr_rate,
+                matches, sample_str, inst_count, is_final=True, stop_status=final_status, gpu_info=gpu_info
             )
             sys.stdout.write("\033[H" + dashboard + "\n\n")
             sys.stdout.flush()
         else:
             reason = "Stopped by user" if interrupted_by_user else "Completed"
-            print(f"\n{reason}: {total_keys:,} keys ({total_keys*2:,} addr) in {format_seconds(elapsed)} ({math.floor(key_rate):,} keys/s). Matches: {matches}")
+            print(f"\n{reason}: {total_keys:,} keys ({total_keys*2:,} addr) in {format_seconds(elapsed)} ({math.floor(key_rate):,} keys/s, {math.floor(addr_rate):,} addr/s). Matches: {matches}")
 
         if interrupted_by_user:
             sys.exit(130)
